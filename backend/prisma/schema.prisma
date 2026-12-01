@@ -1,0 +1,1022 @@
+// Emergency Operations Database Schema
+// Docs: https://pris.ly/d/prisma-schema
+
+generator client {
+  provider        = "prisma-client-js"
+  output          = "../src/generated/prisma"
+  previewFeatures = ["driverAdapters"]
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Enums
+// ─────────────────────────────────────────────────────────────────────────────
+
+enum Role {
+  SUPER_ADMIN
+  ADMIN
+  WATCHER
+  DISPATCHER
+  DRIVER
+  EMT
+  NURSE
+  PARTNER
+}
+
+enum AgencyType {
+  INTERNAL
+  PARTNER
+}
+
+enum IncidentStatus {
+  DRAFT             // Created by watcher, not yet submitted
+  SUBMITTED         // Submitted to dispatch queue
+  DISPATCH_HANDLING // Dispatcher has taken it up
+  DISPATCH_ON_HOLD  // Dispatcher paused it
+  DISPATCHED        // Crew assigned and en route
+  RESOLVED          // Case closed
+}
+
+enum IncidentType {
+  EMERGENCY // a scene somewhere - the classic call
+  REFERRAL  // facility-to-facility transfer of a patient
+}
+
+enum TaskStatus {
+  PENDING
+  ACCEPTED
+  EN_ROUTE
+  AT_SCENE
+  PATIENT_PICKED
+  // Left the scene with the patient, heading to the recommended facility.
+  EN_ROUTE_TO_FACILITY
+  AT_HOSPITAL
+  COMPLETED
+  CANCELLED
+  // Transferred to another ambulance mid-case (see Task.previousTaskId).
+  HANDED_OVER
+}
+
+enum VehicleStatus {
+  READY
+  BUSY
+  MAINTENANCE
+}
+
+/// How a crew check-in's phone location compares with the vehicle's tracker.
+enum CheckInLocationMatch {
+  MATCHED    // phone and tracker agree - crew is at the ambulance
+  MISMATCH   // phone is away from the tracker, or reported a mock location
+  UNVERIFIED // no recent tracker fix to compare against
+}
+
+enum SmsProvider {
+  ADVANTA
+  AFRICAS_TALKING
+  TWILIO
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Agency
+// ─────────────────────────────────────────────────────────────────────────────
+
+model Agency {
+  id          String     @id @default(uuid())
+  name        String
+  type        AgencyType @default(INTERNAL)
+  location    String?
+  contactInfo Json?      @map("contact_info")
+  isActive    Boolean    @default(true) @map("is_active")
+  createdAt   DateTime   @default(now()) @map("created_at")
+  updatedAt   DateTime   @updatedAt @map("updated_at")
+
+  users            User[]
+  incidents        Incident[]      @relation("IncidentAgency")
+  vehicles         Vehicle[]
+  partnerAmbulances PartnerAmbulance[]
+  forwardingFrom   ForwardingLog[] @relation("ForwardingFromAgency")
+  forwardingTo     ForwardingLog[] @relation("ForwardingToAgency")
+
+  @@map("agencies")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// User
+// ─────────────────────────────────────────────────────────────────────────────
+
+model User {
+  id           String   @id @default(uuid())
+  email        String   @unique
+  passwordHash String   @map("password_hash")
+  name         String
+  phone        String?
+  role         Role
+  // Every role the account may act as (max 2, enforced in the create/update
+  // validators). `role` above is the account's primary/default role and is
+  // always kept in sync with roles[0]. When roles.length > 1, login requires
+  // the user to pick which one to activate for the session (see AuthService).
+  roles        Role[]   @default([])
+  // Legacy single-device token, superseded by PushToken (one row per device).
+  // Kept so old rows migrate over; no longer read or written.
+  fcmToken     String?  @map("fcm_token")
+  isActive     Boolean  @default(true) @map("is_active")
+  createdAt    DateTime @default(now()) @map("created_at")
+  updatedAt    DateTime @updatedAt @map("updated_at")
+
+  agencyId String @map("agency_id")
+  agency   Agency @relation(fields: [agencyId], references: [id])
+
+  watchedIncidents    Incident[] @relation("IncidentWatcher")
+  dispatchedIncidents Incident[] @relation("IncidentDispatcher")
+  driverTasks         Task[]     @relation("TaskDriver")
+  emtTasks            Task[]     @relation("TaskEmt")
+  nurseTasks          Task[]     @relation("TaskNurse")
+  emt2Tasks           Task[]     @relation("TaskEmt2")
+  nurse2Tasks         Task[]     @relation("TaskNurse2")
+  auditLogs           AuditLog[]
+
+  currentDriverVehicles Vehicle[] @relation("VehicleCurrentDriver")
+  currentEmtVehicles    Vehicle[] @relation("VehicleCurrentEmt")
+  currentNurseVehicles  Vehicle[] @relation("VehicleCurrentNurse")
+  currentEmt2Vehicles   Vehicle[] @relation("VehicleCurrentEmt2")
+  currentNurse2Vehicles Vehicle[] @relation("VehicleCurrentNurse2")
+
+  uploadedPatientCareReports PatientCareReport[] @relation("UserUploadedPatientCareReports")
+  checkIns                   CheckIn[]           @relation("UserCheckIns")
+  inventoryCheckouts         InventoryCheckout[]
+  checklistChecksMade        VehicleChecklistCheck[] @relation("VehicleChecklistCheckedBy")
+  pushTokens                 PushToken[]
+  biometricKeys              BiometricKey[]
+  facilityRatings            FacilityRating[]
+  handedOverTasks            Task[]              @relation("TaskHandoverBy")
+
+  @@map("users")
+}
+
+// Lets field crew sign in with their phone's fingerprint instead of an SMS
+// code. The phone keeps the random secret behind its biometric prompt; only
+// its SHA-256 is stored here. One row per phone the crew member enabled it on;
+// deleted when they turn it off (or with the user).
+model BiometricKey {
+  id         String    @id @default(uuid())
+  secretHash String    @map("secret_hash")
+  deviceName String?   @map("device_name")
+  userId     String    @map("user_id")
+  user       User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  createdAt  DateTime  @default(now()) @map("created_at")
+  lastUsedAt DateTime? @map("last_used_at")
+
+  @@index([userId])
+  @@map("biometric_keys")
+}
+
+// One Firebase Cloud Messaging token per device a user is signed in on - the
+// crew app on their phone and the web dashboard in their browser each get
+// their own row, so alerts reach every device instead of whichever last
+// registered. A token is unique: re-registering it (e.g. another user signs
+// in on the same phone) moves it to the new user.
+model PushToken {
+  id        String   @id @default(uuid())
+  token     String   @unique
+  platform  String   @default("UNKNOWN") // ANDROID | IOS | WEB | UNKNOWN
+  userId    String   @map("user_id")
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  @@index([userId])
+  @@map("push_tokens")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Incident
+// ─────────────────────────────────────────────────────────────────────────────
+
+model Incident {
+  id             String         @id @default(uuid())
+  // Sequential human case number. caseSeq is a DB-assigned running number
+  // (1, 2, 3…); caseNumber is its display form "Case 001". The sweep resets
+  // the sequence so numbering starts fresh at Case 001.
+  caseSeq        Int            @unique @default(autoincrement()) @map("case_seq")
+  caseNumber     String         @unique @map("case_number")
+  // Client-generated idempotency key for offline capture + sync (#17). When an
+  // offline device replays a queued create, the same clientRef returns the existing
+  // incident instead of creating a duplicate.
+  clientRef      String?        @unique @map("client_ref")
+  status         IncidentStatus @default(DRAFT)
+  chiefComplaint String         @map("chief_complaint") @db.Text
+  locationName   String         @map("location_name")
+  subCounty      String         @map("sub_county")
+  subCountySource String?       @map("sub_county_source") // AUTO | MANUAL - how the sub-county was set
+  lat            Float?
+  lng            Float?
+  alertMode      String?        @map("alert_mode")
+  alertAt        DateTime?      @map("alert_at")
+  notifierDetails Json?         @map("notifier_details")
+
+  // Patient information
+  patientName       String? @map("patient_name")
+  patientAge        String? @map("patient_age")
+  patientGender     String? @map("patient_gender")
+  patientNhif       String? @map("patient_nhif")
+  patientNationalId String? @map("patient_national_id")
+  patientContact    String? @map("patient_contact")
+  nextOfKin         String? @map("next_of_kin")
+
+  // Mass casualty event
+  massCasualty      Boolean @default(false) @map("mass_casualty")
+  massCasualtyCount Int?    @map("mass_casualty_count")
+
+  // Notes and clinical info
+  watcherComments       String? @map("watcher_comments") @db.Text
+  dispatcherComments    String? @map("dispatcher_comments") @db.Text
+  dispatcherChallenges  String? @map("dispatcher_challenges") @db.Text
+  preHospitalManagement String? @map("pre_hospital_management") @db.Text
+  // First-aid advice the dispatcher gave the caller while help was on the way.
+  dispatcherAdvice      String? @map("dispatcher_advice") @db.Text
+  hospitalLevelRequired Int?    @map("hospital_level_required")
+
+  // Extended alert/referral fields
+  alertNature      String? @map("alert_nature")
+  alertNatureDetail String? @map("alert_nature_detail")
+  originOfAlert    String? @map("origin_of_alert")
+  nextOfKinPhone   String? @map("next_of_kin_phone")
+  placeOfReferral  String? @map("place_of_referral")
+  // Why a referral is being transferred (checkbox list on intake), plus free
+  // text when "Other" is ticked.
+  referralReasons     String[] @default([]) @map("referral_reasons")
+  referralReasonOther String?  @map("referral_reason_other")
+  ambulanceUsed    String? @map("ambulance_used")
+  surveillanceNote String? @map("surveillance_note") @db.Text
+
+  // Healthcare worker contacted about this case (name + phone)
+  healthcareWorkerName    String? @map("healthcare_worker_name")
+  healthcareWorkerContact String? @map("healthcare_worker_contact")
+
+  // Maternity vitals (populated when alertNature is Maternity)
+  maternityVitals Json? @map("maternity_vitals")
+
+  // Patient vitals (Temperature, Pulse, Respiration, BP, SPO2, FH)
+  vitals Json? @map("vitals")
+
+  // GBV flag
+  isGbvCase    Boolean @default(false) @map("is_gbv_case")
+
+  // Partner update fields
+  partnerNotes String? @map("partner_notes") @db.Text
+  pcrUrl       String? @map("pcr_url")
+
+  // Case closure
+  closureReason String? @map("closure_reason") @db.Text
+  closedById    String? @map("closed_by_id")
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  // Relations
+  watcherId String @map("watcher_id")
+  watcher   User   @relation("IncidentWatcher", fields: [watcherId], references: [id])
+
+  dispatcherId String? @map("dispatcher_id")
+  dispatcher   User?   @relation("IncidentDispatcher", fields: [dispatcherId], references: [id])
+
+  assignedAgencyId String @map("assigned_agency_id")
+  assignedAgency   Agency @relation("IncidentAgency", fields: [assignedAgencyId], references: [id])
+
+  targetFacilityId String?   @map("target_facility_id")
+  targetFacility   Facility? @relation("IncidentTargetFacility", fields: [targetFacilityId], references: [id])
+
+  // Inter-facility referral: an ambulance collects the patient at the origin
+  // facility (which also becomes the case location) and takes them to
+  // targetFacility. EMERGENCY cases have no origin facility.
+  incidentType     IncidentType @default(EMERGENCY) @map("incident_type")
+  originFacilityId String?      @map("origin_facility_id")
+  originFacility   Facility?    @relation("IncidentOriginFacility", fields: [originFacilityId], references: [id])
+
+  // Unidentified patient ("John Doe"). patientName then holds the placeholder
+  // name and patientDescription the features that will help identify them.
+  patientUnknown     Boolean @default(false) @map("patient_unknown")
+  patientDescription String? @map("patient_description") @db.Text
+  // Running number for unidentified patients: "Unknown 1", "Unknown 2"...
+  // Drawn from the incidents_unknown_seq sequence when the case is logged and
+  // kept after the patient is identified, so "Unknown 3" stays traceable.
+  unknownSeq         Int?      @unique @map("unknown_seq")
+  identifiedAt       DateTime? @map("identified_at")
+  identifiedById     String?   @map("identified_by_id")
+
+  tasks          Task[]
+  forwardingLogs ForwardingLog[]
+  callLogs       CallLog[]
+  gbvReport      GbvReport?
+
+  @@index([originFacilityId])
+  @@map("incidents")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Task
+// ─────────────────────────────────────────────────────────────────────────────
+
+model Task {
+  id     String     @id @default(uuid())
+  status TaskStatus @default(PENDING)
+
+  // Lifecycle timestamps - used for TAT (Turnaround Time) calculations
+  receivedAt        DateTime  @default(now()) @map("received_at")
+  acceptedAt        DateTime? @map("accepted_at")
+  sceneArrivalAt    DateTime? @map("scene_arrival_at")
+  patientPickAt     DateTime? @map("patient_pick_at")
+  sceneDepartureAt  DateTime? @map("scene_departure_at")
+  facilityArrivalAt DateTime? @map("facility_arrival_at")
+  completedAt       DateTime? @map("completed_at")
+  rejectedAt        DateTime? @map("rejected_at")
+  cancelledAt       DateTime? @map("cancelled_at")
+  cancelReason      String?   @map("cancel_reason")
+
+  // Route coordinates. start* is the ambulance's live tracker fix at accept;
+  // end* is the recommended facility at patient pickup.
+  startLat Float? @map("start_lat")
+  startLng Float? @map("start_lng")
+  endLat   Float? @map("end_lat")
+  endLng   Float? @map("end_lng")
+
+  // Straight-line legs, snapped at the moment the crew advances the task:
+  // accept → ambulance tracker to the scene; patient pickup → scene to the
+  // recommended facility. Null when a coordinate was missing at that moment.
+  distanceToSceneKm  Float? @map("distance_to_scene_km")
+  sceneToFacilityKm  Float? @map("scene_to_facility_km")
+
+  // Vital signs captured by the crew at hospital handover (Temperature, Pulse,
+  // Respiration, BP, SPO2, GCS, etc.) - JSON, same shape convention as Incident.vitals.
+  handoverVitals Json? @map("handover_vitals")
+
+  // Transfer to another ambulance (e.g. mechanical breakdown), recorded on
+  // the task that was handed over: when, why, by whom, at which stage, and
+  // where the ambulance was.
+  handedOverAt   DateTime?   @map("handed_over_at")
+  handoverReason String?     @map("handover_reason")
+  handoverStage  TaskStatus? @map("handover_stage")
+  handoverLat    Float?      @map("handover_lat")
+  handoverLng    Float?      @map("handover_lng")
+  handoverById   String?     @map("handover_by_id")
+  handoverBy     User?       @relation("TaskHandoverBy", fields: [handoverById], references: [id])
+
+  // On the replacement task: the task it continues, and - when the patient
+  // was already on board - where to collect them (the broken-down ambulance)
+  // instead of the incident scene.
+  previousTaskId String? @unique @map("previous_task_id")
+  previousTask   Task?   @relation("TaskTransfer", fields: [previousTaskId], references: [id])
+  nextTask       Task?   @relation("TaskTransfer")
+  pickupLat      Float?  @map("pickup_lat")
+  pickupLng      Float?  @map("pickup_lng")
+  pickupName     String? @map("pickup_name")
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  // Relations
+  incidentId String   @map("incident_id")
+  incident   Incident @relation(fields: [incidentId], references: [id])
+
+  vehicleId String  @map("vehicle_id")
+  vehicle   Vehicle @relation(fields: [vehicleId], references: [id])
+
+
+  driverId String @map("driver_id")
+  driver   User   @relation("TaskDriver", fields: [driverId], references: [id])
+
+  emtId String? @map("emt_id")
+  emt   User?   @relation("TaskEmt", fields: [emtId], references: [id])
+
+  nurseId String? @map("nurse_id")
+  nurse   User?   @relation("TaskNurse", fields: [nurseId], references: [id])
+
+  // Second medic slots: a valid crew is any two medics (EMT + nurse, two EMTs,
+  // or two nurses), so either role can appear twice. See fleet/crew.ts.
+  emt2Id String? @map("emt2_id")
+  emt2   User?   @relation("TaskEmt2", fields: [emt2Id], references: [id])
+
+  nurse2Id String? @map("nurse2_id")
+  nurse2   User?   @relation("TaskNurse2", fields: [nurse2Id], references: [id])
+
+  patientCareReports PatientCareReport[]
+  stops              TaskStop[]
+  facilityRatings    FacilityRating[]
+
+  @@map("tasks")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// TaskStop - additional destination(s) added during a task, e.g. re-routing from
+// one facility to another (KNH -> Mama Lucy). Ordered by `sequence`.
+// ─────────────────────────────────────────────────────────────────────────────
+model TaskStop {
+  id        String   @id @default(uuid())
+  taskId    String   @map("task_id")
+  task      Task     @relation(fields: [taskId], references: [id], onDelete: Cascade)
+
+  name       String                              // destination label, e.g. "Mama Lucy Hospital"
+  facilityId String?  @map("facility_id")         // optional link to a known facility
+  lat        Float?
+  lng        Float?
+  note       String?  @db.Text
+  sequence   Int      @default(0)                 // display/visit order
+  arrivedAt  DateTime? @map("arrived_at")
+
+  addedById  String?  @map("added_by_id")          // soft link to the crew/dispatcher who added it
+  createdAt  DateTime @default(now()) @map("created_at")
+
+  @@index([taskId])
+  @@map("task_stops")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// StandbyDeployment - an ambulance placed on standby for an event or at a location
+// (e.g. a match, a rally, a hospital). Used for fleet standby reporting (#11).
+// A row is "active" while endedAt is null.
+// ─────────────────────────────────────────────────────────────────────────────
+model StandbyDeployment {
+  id        String   @id @default(uuid())
+  vehicleId String   @map("vehicle_id")
+  vehicle   Vehicle  @relation(fields: [vehicleId], references: [id])
+
+  title     String                              // event / reason, e.g. "Derby match standby"
+  location  String?                             // where the vehicle is stationed
+  lat       Float?
+  lng       Float?
+  notes     String?  @db.Text
+
+  startedAt DateTime  @default(now()) @map("started_at")
+  endedAt   DateTime? @map("ended_at")           // null = still on standby
+
+  createdById String? @map("created_by_id")      // soft link to the user who logged it
+  createdAt   DateTime @default(now()) @map("created_at")
+
+  @@index([vehicleId])
+  @@index([startedAt])
+  @@map("standby_deployments")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// PartnerAmbulance - partner-owned ambulances (Red Cross, Fire Brigade, etc.).
+// These have no GPS trackers, so we store reference vehicle information only; they
+// are shown to dispatchers as available partner capacity, not live-tracked.
+// ─────────────────────────────────────────────────────────────────────────────
+model PartnerAmbulance {
+  id                 String   @id @default(uuid())
+  // Optional: county/EOC-owned no-tracker ambulances have no partner agency.
+  agencyId           String?  @map("agency_id")
+  agency             Agency?  @relation(fields: [agencyId], references: [id])
+
+  registrationNumber String   @map("registration_number")
+  vehicleType        String?  @map("vehicle_type")     // e.g. BLS / ALS / Fire engine
+  contactName        String?  @map("contact_name")
+  contactPhone       String?  @map("contact_phone")
+  baseLocation       String?  @map("base_location")    // where it is usually stationed
+  capacity           String?                            // free text, e.g. "2 stretchers"
+  notes              String?  @db.Text
+  isActive           Boolean  @default(true) @map("is_active")
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  @@index([agencyId])
+  @@map("partner_ambulances")
+}
+
+model PatientCareReport {
+  id        String   @id @default(uuid())
+  note      String   @default("")
+  filePath  String   @map("file_path")
+  mimeType  String   @map("mime_type")
+  fileSize  Int      @map("file_size")
+  createdAt DateTime @default(now()) @map("created_at")
+
+  taskId     String @map("task_id")
+  task       Task   @relation(fields: [taskId], references: [id], onDelete: Cascade)
+  uploaderId String @map("uploader_id")
+  uploader   User   @relation(fields: [uploaderId], references: [id], name: "UserUploadedPatientCareReports")
+
+  @@index([taskId])
+  @@map("patient_care_reports")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Vehicle
+// ─────────────────────────────────────────────────────────────────────────────
+
+model Vehicle {
+  id                 String        @id @default(uuid())
+  registrationNumber String        @unique @map("registration_number")
+  imei               String        @unique
+  status             VehicleStatus @default(READY)
+  isActive           Boolean       @default(true) @map("is_active")
+  lastLat            Float?    @map("last_lat")
+  lastLng            Float?    @map("last_lng")
+  lastLocationAt     DateTime? @map("last_location_at")
+  lastLocationName   String?   @map("last_location_name")
+  // Last fix from the GPS tracker fitted to the vehicle, written only by the
+  // tracker poller. lastLat/lastLng above can also come from a crew phone,
+  // so check-in verification compares against these instead.
+  trackerLat         Float?    @map("tracker_lat")
+  trackerLng         Float?    @map("tracker_lng")
+  trackerAt          DateTime? @map("tracker_at")
+  // Live fuel-level snapshot from the GPS poller (Uffizio's "Fuel" array on
+  // getTokenBaseLiveData), only set when the tracker reports a real fuel
+  // sensor port (name containing "fuel") - a generic "Analog Input" port
+  // reporting 0 means no probe is fitted, not an empty tank, so that case is
+  // left null rather than persisted as 0. See TrackingService.mapToInternalFormat.
+  lastFuelLevelL     Float?    @map("last_fuel_level_l")
+  lastFuelLevelAt    DateTime? @map("last_fuel_level_at")
+  // Previous GPS sample used to add up distance driven (see VehicleDistanceHour).
+  distLastLat         Float?    @map("dist_last_lat")
+  distLastLng         Float?    @map("dist_last_lng")
+  distLastAt          DateTime? @map("dist_last_at")
+  distLastOdometerKm  Float?    @map("dist_last_odometer_km")
+  createdAt          DateTime  @default(now()) @map("created_at")
+  updatedAt          DateTime  @updatedAt @map("updated_at")
+
+  // Start of the current shift's equipment checklist window - bumped whenever
+  // a driver checks in (see fleet.service.ts checkInToCrew). A
+  // VehicleChecklistCheck only counts toward dispatch-readiness if it happened
+  // at or after this timestamp, so a new shift always starts unconfirmed.
+  checklistResetAt DateTime @default(now()) @map("checklist_reset_at")
+
+  agencyId String @map("agency_id")
+  agency   Agency @relation(fields: [agencyId], references: [id])
+
+  // Current crew checked in to this vehicle (set by the mobile app at shift start)
+  currentDriverId String? @map("current_driver_id")
+  currentDriver   User?   @relation("VehicleCurrentDriver", fields: [currentDriverId], references: [id])
+
+  currentEmtId    String? @map("current_emt_id")
+  currentEmt      User?   @relation("VehicleCurrentEmt", fields: [currentEmtId], references: [id])
+
+  currentNurseId  String? @map("current_nurse_id")
+  currentNurse    User?   @relation("VehicleCurrentNurse", fields: [currentNurseId], references: [id])
+
+  // Second medic slots - see the note on Task.emt2Id.
+  currentEmt2Id   String? @map("current_emt2_id")
+  currentEmt2     User?   @relation("VehicleCurrentEmt2", fields: [currentEmt2Id], references: [id])
+
+  currentNurse2Id String? @map("current_nurse2_id")
+  currentNurse2   User?   @relation("VehicleCurrentNurse2", fields: [currentNurse2Id], references: [id])
+
+  tasks     Task[]
+  checkIns  CheckIn[]
+  standbys  StandbyDeployment[]
+  inventoryCheckouts InventoryCheckout[]
+  checklistChecks    VehicleChecklistCheck[]
+  distanceHours      VehicleDistanceHour[]
+
+  @@map("vehicles")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// VehicleDistanceHour - kilometres an ambulance drove in one clock hour
+// (Africa/Nairobi), accumulated every GPS poll from the tracker's odometer when
+// it reports one, else from the straight-line legs between fixes. One row per
+// vehicle per hour; powers the hourly distance report on Fuel Monitoring.
+// ─────────────────────────────────────────────────────────────────────────────
+model VehicleDistanceHour {
+  id            String   @id @default(uuid())
+  vehicleId     String   @map("vehicle_id")
+  vehicle       Vehicle  @relation(fields: [vehicleId], references: [id], onDelete: Cascade)
+  hourStart     DateTime @map("hour_start")
+  distanceKm    Float    @default(0) @map("distance_km")
+  movingSamples Int      @default(0) @map("moving_samples")
+  source        String   @default("GPS") // GPS | ODOMETER
+  updatedAt     DateTime @default(now()) @updatedAt @map("updated_at")
+
+  @@unique([vehicleId, hourStart])
+  @@index([hourStart])
+  @@map("vehicle_distance_hours")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// CheckIn - a crew member (driver/EMT/nurse) starting a shift on a vehicle.
+// Captures an accountability selfie + GPS location at the moment of check-in.
+// ─────────────────────────────────────────────────────────────────────────────
+
+model CheckIn {
+  id           String   @id @default(uuid())
+  role         Role
+  lat          Float
+  lng          Float
+  locationName String?  @map("location_name")
+  selfiePath   String   @map("selfie_path")
+  checkedInAt  DateTime @default(now()) @map("checked_in_at")
+
+  // Phone fix quality, as reported by the device.
+  accuracyM    Float?   @map("accuracy_m")
+  mockLocation Boolean  @default(false) @map("mock_location")
+  // False when the phone can't tell a simulated fix from a real one (iOS
+  // before 15), so mockLocation=false there proves nothing.
+  mockCheckAvailable Boolean @default(true) @map("mock_check_available")
+
+  // Where the vehicle's own GPS tracker put it at check-in time, and how
+  // that compares with the phone - see fleet/checkin-location.ts.
+  vehicleLat    Float?               @map("vehicle_lat")
+  vehicleLng    Float?               @map("vehicle_lng")
+  vehicleFixAt  DateTime?            @map("vehicle_fix_at")
+  distanceM     Int?                 @map("distance_m")
+  locationMatch CheckInLocationMatch @default(UNVERIFIED) @map("location_match")
+
+  vehicleId String  @map("vehicle_id")
+  vehicle   Vehicle @relation(fields: [vehicleId], references: [id])
+
+  userId String @map("user_id")
+  user   User   @relation("UserCheckIns", fields: [userId], references: [id])
+
+  @@index([vehicleId])
+  @@index([userId])
+  @@map("check_ins")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Facility
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Who runs a facility: government (county/national) or privately owned.
+enum FacilityOwnership {
+  PUBLIC
+  PRIVATE
+}
+
+model Facility {
+  id        String   @id @default(uuid())
+  name      String
+  type      String   // e.g., "Hospital", "Health Centre", "Clinic"
+  ownership FacilityOwnership @default(PUBLIC)
+  kephLevel Int      @map("keph_level") // 1–6, Kenya KEPH classification
+  subCounty String   @map("sub_county")
+  lat       Float
+  lng       Float
+  isActive  Boolean  @default(true) @map("is_active")
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  incidents      Incident[] @relation("IncidentTargetFacility")
+  referralsOut   Incident[] @relation("IncidentOriginFacility")
+  ratings        FacilityRating[]
+
+  @@map("facilities")
+}
+
+// A crew member's rating of the receiving facility after a case: 1-5 stars,
+// optional quick tags ("Quick handover", "Long wait", ...) and a comment.
+// One per crew member per case - rating again updates it.
+model FacilityRating {
+  id         String   @id @default(uuid())
+  stars      Int
+  tags       String[] @default([])
+  comment    String?
+  createdAt  DateTime @default(now()) @map("created_at")
+  updatedAt  DateTime @updatedAt @map("updated_at")
+
+  taskId     String   @map("task_id")
+  task       Task     @relation(fields: [taskId], references: [id], onDelete: Cascade)
+  facilityId String   @map("facility_id")
+  facility   Facility @relation(fields: [facilityId], references: [id])
+  userId     String   @map("user_id")
+  user       User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([taskId, userId])
+  @@index([facilityId])
+  @@map("facility_ratings")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// SubCounty - user-extensible administrative region list (county-specific,
+// e.g. a county's sub-counties). Referenced by name as free text from
+// Facility.subCounty / Incident.subCounty, not a foreign key, so admins can
+// freely add/remove entries without touching existing records.
+// ─────────────────────────────────────────────────────────────────────────────
+
+model SubCounty {
+  id        String   @id @default(uuid())
+  name      String   @unique
+  sortOrder Int      @default(0) @map("sort_order")
+  createdAt DateTime @default(now()) @map("created_at")
+
+  @@map("sub_counties")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// CallLog - Yeastar PBX call records
+// ─────────────────────────────────────────────────────────────────────────────
+
+enum CallDirection {
+  INBOUND
+  OUTBOUND
+  INTERNAL
+}
+
+enum CallStatus {
+  RINGING
+  ANSWERED
+  NO_ANSWER
+  BUSY
+  FAILED
+}
+
+model CallLog {
+  id           String        @id @default(uuid())
+  callId       String        @unique @map("call_id")
+  direction    CallDirection @default(INBOUND)
+  callFrom     String        @map("call_from")
+  callTo       String        @map("call_to")
+  startedAt    DateTime      @map("started_at")
+  endedAt      DateTime?     @map("ended_at")
+  duration     Int           @default(0)
+  talkDuration Int           @default(0) @map("talk_duration")
+  status       CallStatus    @default(RINGING)
+  recording    String?
+  trunkName    String?       @map("trunk_name")
+  didNumber    String?       @map("did_number")
+  notes        String?
+  createdAt    DateTime      @default(now()) @map("created_at")
+
+  // Call quality review: a call is flagged into the "For evaluation" folder,
+  // then a supervisor scores it. Names are snapshots, kept if the user goes.
+  forEvaluation   Boolean   @default(false) @map("for_evaluation")
+  evalReason      String?   @map("eval_reason")
+  evalFlaggedAt   DateTime? @map("eval_flagged_at")
+  evalFlaggedBy   String?   @map("eval_flagged_by")
+  evalScore       Int?      @map("eval_score")
+  evalNotes       String?   @map("eval_notes")
+  evaluatedAt     DateTime? @map("evaluated_at")
+  evaluatedBy     String?   @map("evaluated_by")
+
+  incidentId String?   @map("incident_id")
+  incident   Incident? @relation(fields: [incidentId], references: [id])
+
+  @@index([forEvaluation, startedAt])
+  @@map("call_logs")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// ForwardingLog
+// ─────────────────────────────────────────────────────────────────────────────
+
+model ForwardingLog {
+  id        String   @id @default(uuid())
+  reason    String   @db.Text
+  createdAt DateTime @default(now()) @map("created_at")
+
+  incidentId String   @map("incident_id")
+  incident   Incident @relation(fields: [incidentId], references: [id])
+
+  fromAgencyId String @map("from_agency_id")
+  fromAgency   Agency @relation("ForwardingFromAgency", fields: [fromAgencyId], references: [id])
+
+  toAgencyId String @map("to_agency_id")
+  toAgency   Agency @relation("ForwardingToAgency", fields: [toAgencyId], references: [id])
+
+  @@map("forwarding_logs")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// IncidentNatureOption - user-extensible nature/detail taxonomy
+// ─────────────────────────────────────────────────────────────────────────────
+
+model IncidentNatureOption {
+  id        String   @id @default(uuid())
+  nature    String   // e.g. "Maternity (maternal & neonatal disorders)"
+  detail    String?  // e.g. "Miscarriage" - null = top-level nature
+  sortOrder Int      @default(0) @map("sort_order") // preserves the intended display order
+  createdAt DateTime @default(now()) @map("created_at")
+
+  @@unique([nature, detail])
+  @@map("incident_nature_options")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// GbvReport - Gender-Based Violence supplementary data, one-to-one with Incident
+// ─────────────────────────────────────────────────────────────────────────────
+
+model GbvReport {
+  id String @id @default(uuid())
+
+  survivorResidence String?  @map("survivor_residence")
+  hasDisability     Boolean? @map("has_disability")
+  gbvTypes          String[] @map("gbv_types")
+  violationLocation String?  @map("violation_location")
+  referredFor       String[] @map("referred_for")
+  referralFacility  String?  @map("referral_facility")
+  firstDisclosedTo  String?  @map("first_disclosed_to") @db.Text
+  challenges        String?  @db.Text
+  recommendations   String?  @db.Text
+  comment           String?  @db.Text
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  incidentId String   @unique @map("incident_id")
+  incident   Incident @relation(fields: [incidentId], references: [id])
+
+  @@map("gbv_reports")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// AuditLog
+// ─────────────────────────────────────────────────────────────────────────────
+
+model AuditLog {
+  id          String   @id @default(uuid())
+  action      String   // CREATE, UPDATE, DELETE, LOGIN, FORWARD
+  subjectType String   @map("subject_type") // INCIDENT, TASK, USER, VEHICLE
+  subjectId   String   @map("subject_id")
+  oldValues   Json?    @map("old_values")
+  newValues   Json?    @map("new_values")
+  ipAddress   String?  @map("ip_address")
+  userAgent   String?  @map("user_agent")
+  createdAt   DateTime @default(now()) @map("created_at")
+
+  userId String @map("user_id")
+  user   User   @relation(fields: [userId], references: [id])
+
+  @@map("audit_logs")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// SMS - outbound messaging via Advanta. SmsMessage is the audit log (one row
+// per recipient). SmsContact is a managed recipient list grouped by tag
+// (e.g. SURVEILLANCE). SmsTemplate holds editable message bodies.
+// ─────────────────────────────────────────────────────────────────────────────
+
+model SmsMessage {
+  id                String   @id @default(uuid())
+  recipient         String                            // normalized MSISDN, e.g. 2547XXXXXXXX
+  message           String   @db.Text
+  channel           String   @default("SMS")           // SMS | WHATSAPP
+  category          String   @default("MANUAL")       // MANUAL | AUTO_PARTNER | SURVEILLANCE
+  status            String   @default("SENT")          // SENT | FAILED
+  provider          String?                            // gateway that sent it: ADVANTA | AFRICAS_TALKING | TWILIO | ADVANTA_ENV
+  providerMessageId String?  @map("provider_message_id")
+  error             String?  @db.Text
+  groupLabel        String?  @map("group_label")       // e.g. recipient group / niche tag
+  incidentId        String?  @map("incident_id")       // soft link (no FK) for auto-notify dedup
+  sentById          String?  @map("sent_by_id")        // soft link to the user who triggered a manual send
+  createdAt         DateTime @default(now()) @map("created_at")
+
+  @@index([createdAt])
+  @@index([incidentId])
+  @@index([category])
+  @@map("sms_messages")
+}
+
+model SmsContact {
+  id        String   @id @default(uuid())
+  name      String
+  phone     String
+  group     String                                     // free tag, e.g. SURVEILLANCE, MEDIA
+  isActive  Boolean  @default(true) @map("is_active")
+  createdAt DateTime @default(now()) @map("created_at")
+
+  @@index([group])
+  @@map("sms_contacts")
+}
+
+model SmsTemplate {
+  id        String   @id @default(uuid())
+  key       String   @unique                           // GBV | MCI | SURVEILLANCE
+  label     String
+  body      String   @db.Text
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  @@map("sms_templates")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// SmsGateway - DB-backed, encrypted credentials per SMS provider, configured
+// from the admin SMS Gateway settings. Exactly one row may be isActive at a
+// time (enforced in SmsGatewayService, not the DB): every SMS (login codes,
+// bulk, alerts) goes through it first, then through the other configured
+// gateways marked useAsBackup, then the ADVANTA_* env account. See
+// modules/settings/sms-gateway.service.ts and modules/sms/drivers.ts.
+// ─────────────────────────────────────────────────────────────────────────────
+
+model SmsGateway {
+  id          String      @id @default(uuid())
+  provider    SmsProvider @unique
+  configEnc   String      @db.Text                      // AES-256-GCM JSON blob of credential fields
+  isActive    Boolean     @default(false) @map("is_active")
+  useAsBackup Boolean     @default(true) @map("use_as_backup") // tried when the active gateway can't send
+  createdAt   DateTime    @default(now()) @map("created_at")
+  updatedAt   DateTime    @updatedAt @map("updated_at")
+  updatedById String?     @map("updated_by_id")          // soft link (no FK) to the admin who last saved it
+
+  @@map("sms_gateways")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// PushGateway - DB-backed, encrypted Firebase service-account credentials for
+// sending mobile push (new-case alerts to a crew's fcmToken). Only one
+// provider exists (Firebase), so at most one row ever exists - unlike
+// SmsGateway there's no `provider` key. Configured from the admin Push
+// Notifications settings UI. See modules/settings/push-gateway.service.ts.
+// ─────────────────────────────────────────────────────────────────────────────
+
+model PushGateway {
+  id          String   @id @default(uuid())
+  configEnc   String   @db.Text                        // AES-256-GCM JSON blob of { serviceAccountJson }
+  isActive    Boolean  @default(false) @map("is_active")
+  createdAt   DateTime @default(now()) @map("created_at")
+  updatedAt   DateTime @updatedAt @map("updated_at")
+  updatedById String?  @map("updated_by_id")            // soft link (no FK) to the admin who last saved it
+
+  @@map("push_gateways")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// InventoryItem - ambulance / EOC stock (vitals equipment, consumables, etc.)
+// ─────────────────────────────────────────────────────────────────────────────
+
+model InventoryItem {
+  id                  String   @id @default(uuid())
+  name                String
+  category            String   // VITALS | CONSUMABLES | MEDICATION | AIRWAY | WOUND_CARE | OTHER
+  itemType            String   @default("MEDICAL") @map("item_type") // MEDICAL | VEHICLE
+  unit                String   @default("each") // each | box | pack | litre | set | check
+  quantityStock       Int      @default(0) @map("quantity_stock")
+  reorderLevel        Int      @default(0) @map("reorder_level")
+  // Whether this item must be confirmed present (via VehicleChecklistCheck)
+  // before a dispatcher can assign a vehicle to a case. Admin-toggleable so
+  // the pre-dispatch checklist can be narrowed later without a schema change.
+  requiredForDispatch Boolean  @default(true) @map("required_for_dispatch")
+  notes               String?  @db.Text
+  isActive            Boolean  @default(true) @map("is_active")
+  createdAt           DateTime @default(now()) @map("created_at")
+  updatedAt           DateTime @updatedAt @map("updated_at")
+
+  checkouts       InventoryCheckout[]
+  checklistChecks VehicleChecklistCheck[]
+
+  @@index([category])
+  @@index([isActive])
+  @@index([itemType])
+  @@map("inventory_items")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// InventoryCheckout - stock drawn from central InventoryItem stock onto a
+// specific ambulance (crew "cart" checkout). Shared by all crew currently
+// checked into that vehicle. Returning reduces the outstanding quantity and
+// adds it back to the central InventoryItem stock.
+// ─────────────────────────────────────────────────────────────────────────────
+
+model InventoryCheckout {
+  id               String    @id @default(uuid())
+  quantity         Int                                  // original quantity taken
+  returnedQuantity Int       @default(0) @map("returned_quantity")
+  status           String    @default("CHECKED_OUT")     // CHECKED_OUT | RETURNED
+  checkedOutAt     DateTime  @default(now()) @map("checked_out_at")
+  returnedAt       DateTime? @map("returned_at")
+
+  itemId String        @map("item_id")
+  item   InventoryItem @relation(fields: [itemId], references: [id])
+
+  userId String @map("user_id")
+  user   User   @relation(fields: [userId], references: [id])
+
+  vehicleId String  @map("vehicle_id")
+  vehicle   Vehicle @relation(fields: [vehicleId], references: [id])
+
+  @@index([itemId])
+  @@index([userId])
+  @@index([vehicleId])
+  @@index([status])
+  @@map("inventory_checkouts")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// VehicleChecklistCheck - latest pass/fail confirmation of one InventoryItem
+// being present/accounted for on one vehicle. One row per (vehicle, item) -
+// re-confirming overwrites the previous state rather than logging history.
+// A check only counts toward dispatch-readiness while checkedAt is at or
+// after the vehicle's current Vehicle.checklistResetAt (see fleet/checklist.ts).
+// ─────────────────────────────────────────────────────────────────────────────
+
+model VehicleChecklistCheck {
+  id        String   @id @default(uuid())
+  status    String   // OK | ISSUE
+  note      String?  @db.Text
+  checkedAt DateTime @default(now()) @map("checked_at")
+
+  vehicleId String        @map("vehicle_id")
+  vehicle   Vehicle       @relation(fields: [vehicleId], references: [id])
+
+  itemId String        @map("item_id")
+  item   InventoryItem @relation(fields: [itemId], references: [id])
+
+  checkedById String @map("checked_by_id")
+  checkedBy   User   @relation("VehicleChecklistCheckedBy", fields: [checkedById], references: [id])
+
+  @@unique([vehicleId, itemId])
+  @@index([vehicleId])
+  @@map("vehicle_checklist_checks")
+}
